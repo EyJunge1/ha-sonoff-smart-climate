@@ -12,7 +12,7 @@ Intelligent control of Sonoff TRVZB thermostats with external temperature sensor
 - **Fallback** — switches to the internal sensor if external sensors fail
 - **Unit conversion** — °F / K → °C
 - **Skip when off** — optional; avoids waking a TRV that is turned off
-- **Window detection** — turns climate off immediately when open; restores heat immediately when closed
+- **Window detection** — pauses the zone on opening and starts restoring it when the last contact closes
 - **Battery-friendly** — updates only when values change (+ rare failsafe push)
 
 ## Requirements
@@ -70,6 +70,12 @@ use_blueprint:
       - binary_sensor.living_room_window
 ```
 
+With **Synchronize Target Temperature** enabled (default), the first active TRV in the configured order supplies the group's mode and setpoint. Opening any contact pauses heating. Once every contact reports closed, all TRVs resume together, including any individually switched off before ventilation. If all were off, they stay off. Disable synchronization to restore only previously active TRVs with their individual settings.
+
+Use one automation per zone; no extra helpers are needed. Temporary scenes store each TRV's settings until Home Assistant reports the requested mode and setpoint (mode only if no valid setpoint was available). Offline TRVs retry on reconnection or the 30-second heartbeat without resetting already restored peers. A contact reporting `unknown` or `unavailable` blocks a pending restore.
+
+Update the blueprint with windows closed and heating in its normal state. Home Assistant clears dynamic scenes on restart or scene reload, so check the heating manually if that happens during ventilation.
+
 ## FAQ
 
 **Sensor unavailable?** Ignored. If all fail → internal sensor. Recovers automatically.
@@ -94,12 +100,16 @@ use_blueprint:
 
 ## How it works
 
-1. **Window** (priority) — while open, heating is forced `off` and all other logic is blocked; on close → restore previous mode + temperature immediately
+1. **Window** (priority) — while open, heating is forced `off` and all other logic is blocked. Restoration starts without a configured delay; a slow TRV can take up to 3 seconds of confirmation time per attempt before moving to the next.
 2. **Average** — valid external temps (°F/K converted), ignore TRV’s own sensor
 3. **Mode + push** — external/internal (Z2M options or ZHA switch), write average
-4. **Sync** — on dial change, match setpoints across TRVs (`restart` mode)
+4. **Sync** — on dial change, match setpoints across TRVs. Runs are queued so thermostat feedback cannot interrupt a group update.
 
-Triggers: `interval` (30s), `ha_start`, `sensor_change`, `target_temp_change`, `thermostat_state`, `window_change`, `window_closed`.
+Triggers: `interval` (30s), `ha_start`, `sensor_change`, `target_temp_change`, `thermostat_state`, `window_change`.
+
+## Local checks
+
+Run `python -m unittest -v` with PyYAML and Jinja2 installed. These tests render blueprint templates with simulated states; they do not execute Home Assistant actions or verify Zigbee delivery.
 
 ## License
 

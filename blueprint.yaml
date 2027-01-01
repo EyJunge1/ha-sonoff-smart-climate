@@ -75,7 +75,7 @@ blueprint:
 
         sync_target_temperature:
           name: Synchronize Target Temperature
-          description: Match setpoints across all selected TRVs
+          description: Match setpoints and resume as one group using the first active TRV on window open
           default: true
           selector:
             boolean:
@@ -164,21 +164,19 @@ variables:
   window_sensor_list: >
     {{ [window_sensors] if window_sensors is string else (window_sensors if window_sensors else []) }}
 
-  # Swap inverted min/max so a bad config cannot break validation entirely
-  temp_min_valid: >
-    {{ temp_min if temp_min < temp_max else temp_max - 1 }}
+  # Automation variables are evaluated before queueing. Remember whether this
+  # setpoint event arrived during ventilation, even if its scene is gone later.
+  scene_prefix: "sonoff_window_{{ this.entity_id.split('.')[1] }}_trv_"
+  window_feedback: >
+    {{ enable_window and trigger is defined and trigger.id is defined and trigger.id == 'target_temp_change' and
+       ('on' in window_sensor_list | map('states') | list or
+        states.scene | selectattr('entity_id', 'match', '^scene[.]' ~ scene_prefix ~ trigger.entity_id.split('.')[1] ~ '_(heat|auto|off)_[0-9]+$') | list | count > 0) }}
 
-  temp_max_valid: >
-    {{ temp_max if temp_max > temp_min else temp_min + 1 }}
-
-  # TRVZB failsafe ~2h without an external update → re-push on schedule even if unchanged.
-  # Interval fires at :00 and :30; we only force once at second 0 of matching minutes.
+  # Count continuous minutes, not minutes within the hour (45/60/75/90 min).
   force_temp_refresh: >
-    {{ trigger.id in ['interval', 'ha_start'] and
-       (
-         trigger.id == 'ha_start' or
-         (now().minute % (failsafe_refresh_minutes | int) == 0 and now().second | int == 0)
-       ) }}
+    {{ trigger is defined and trigger.id is defined and (trigger.id == 'ha_start' or
+       (trigger.id == 'interval' and trigger.now.second == 0 and
+        (as_timestamp(trigger.now) | int // 60) % (failsafe_refresh_minutes | int) == 0)) }}
 
   # Discover per-device entities by stable name suffixes (Z2M + ZHA differ here)
   detected_entities: >
@@ -211,8 +209,7 @@ variables:
   temp_sensor_select_list: "{{ detected_entities.selects }}"
   zha_ext_switch_list: "{{ detected_entities.zha_ext }}"
 
-mode: restart
-max_exceeded: silent
+mode: queued
 
 triggers:
   # Heartbeat for recovery + failsafe refresh timing
@@ -227,9 +224,7 @@ triggers:
   - trigger: state
     entity_id: !input temp_sensors
     id: sensor_change
-    not_to:
-      - unavailable
-      - unknown
+    to: null
 
   - trigger: state
     entity_id: !input thermostats
@@ -244,7 +239,7 @@ triggers:
       - unavailable
       - unknown
 
-  # Immediate reaction on any window state change (open → off; also feeds windows_open guard)
+  # Re-evaluate the whole zone, including contacts recovering from an outage.
   - trigger: state
     entity_id: !input window_sensors
     id: window_change
@@ -253,115 +248,121 @@ triggers:
       - unavailable
       - unknown
 
-  # Restore as soon as a window closes (and no other configured window is still open).
-  # Do not use an action delay — mode:restart cancels delays on every TRV/sensor update.
-  - trigger: state
-    entity_id: !input window_sensors
-    id: window_closed
-    enabled: !input enable_window_detection
-    to: "off"
-
 conditions:
   - condition: template
     value_template: "{{ thermostat_list | length > 0 }}"
 
 actions:
-  # --- Window guard (runs on EVERY trigger while a window is open) ---
-  # Turning climate off changes its state → mode:restart would re-run temp sync and
-  # TRVZB often jumps back to heat. While windows are open we force off and STOP.
+  # Evaluate contacts inside the queue: TRV feedback must not cancel a group update.
   - variables:
-      windows_open: >
-        {{ enable_window and window_sensor_list | length > 0 and
-           (
-             expand(window_sensor_list)
-             | rejectattr('state', 'in', ['unavailable', 'unknown', 'none', ''])
-             | selectattr('state', 'in', ['on', 'open'])
-             | list | count > 0
-           ) }}
-      window_scene_id: >
-        {{ this.entity_id
-           | replace('automation.', '')
-           | regex_replace('[^a-zA-Z0-9_]', '_')
-           | lower }}_pre_window
-      window_scene_entity: "scene.{{ window_scene_id }}"
-      # Only non-off climates — empty while already held off (do not overwrite snapshot)
-      saved_climate_states: >
-        {% set ns = namespace(items=[]) %}
-        {% if windows_open %}
-          {% for t in thermostat_list %}
-            {% if states(t) not in ['off', 'unavailable', 'unknown', 'none', ''] %}
-              {% set temp = state_attr(t, 'temperature') %}
-              {% set ns.items = ns.items + [{
-                'entity_id': t,
-                'hvac_mode': states(t),
-                'temperature': temp | float(0) if temp is not none else 0
-              }] %}
-            {% endif %}
-          {% endfor %}
-        {% endif %}
-        {{ ns.items }}
-      # scene.create requires climate "state" (string). Snapshot BEFORE climate.off —
-      # turning climate off retriggers this automation (mode:restart) and would otherwise
-      # skip scene.create because saved_climate_states is then empty.
-      window_scene_entities: >
-        {% set ns = namespace(entities={}) %}
-        {% for item in saved_climate_states %}
-          {% set entry = {'state': item.hvac_mode} %}
-          {% if item.temperature | float(0) >= 5 %}
-            {% set entry = dict(entry, temperature=item.temperature | float) %}
-          {% endif %}
-          {% set ns.entities = dict(ns.entities, **{item.entity_id: entry}) %}
-        {% endfor %}
-        {{ ns.entities }}
+      pending: {}
+  - if: "{{ enable_window and window_sensor_list | length > 0 }}"
+    then:
+      - variables:
+          contacts: "{{ window_sensor_list | map('states') | list }}"
+          active: "{{ thermostat_list | select('is_state', ['heat', 'auto']) | list }}"
+          # HA exposes only scene members. The suffix records mode and tenths of °C
+          # for confirmation; 0 means no setpoint was available at capture time.
+          pending: >
+            {% set ns = namespace(items={}) %}
+            {% for scene in states.scene if scene.entity_id.startswith('scene.' ~ scene_prefix) %}
+              {% set members = scene.attributes.get('entity_id', []) %}
+              {% if members | count == 1 and members[0] in thermostat_list and
+                    scene.entity_id is match('^scene[.]' ~ scene_prefix ~ members[0].split('.')[1] ~ '_(heat|auto|off)_[0-9]+$') %}
+                {% set ns.items = dict(ns.items, **{members[0]: scene.entity_id}) %}
+              {% endif %}
+            {% endfor %}
+            {{- ns.items -}}
+      - choose:
+          - conditions: >
+              {{ 'on' in contacts or (pending | count > 0 and contacts | reject('eq', 'off') | list | count > 0) }}
+            sequence:
+              # Freeze all settings before any off command. Remember an all-off zone too.
+              - variables:
+                  snapshot: >
+                    {% set ns = namespace(items={}) %}
+                    {% for trv in thermostat_list if trv not in pending %}
+                      {% set source = active[0] if sync_target_temp and active else trv %}
+                      {% set mode = states(source) %}
+                      {% if mode in ['heat', 'auto', 'off'] %}
+                        {% set entry = {'state': mode} %}
+                        {% set temp = state_attr(source, 'temperature') | float(none) %}
+                        {% if mode != 'off' and temp is number and 4 <= temp <= 35 %}
+                          {% set entry = dict(entry, temperature=temp) %}
+                        {% endif %}
+                        {% set ns.items = dict(ns.items, **{trv: entry}) %}
+                      {% endif %}
+                    {% endfor %}
+                    {{- ns.items -}}
+              - repeat:
+                  for_each: "{{ snapshot | list }}"
+                  sequence:
+                    - variables:
+                        entry: "{{ snapshot[repeat.item] }}"
+                    - action: scene.create
+                      data:
+                        scene_id: >-
+                          {{ scene_prefix ~ repeat.item.split('.')[1] ~ '_' ~ entry.state ~ '_'
+                             ~ ((entry.get('temperature', 0) * 10) | round | int) }}
+                        entities: "{{ {repeat.item: snapshot[repeat.item]} }}"
+              - if: "{{ active | count > 0 }}"
+                then:
+                  - action: climate.set_hvac_mode
+                    target:
+                      entity_id: "{{ active }}"
+                    data:
+                      hvac_mode: 'off'
+                  # A fast close must not race a delayed off report.
+                  - wait_template: "{{ active | reject('is_state', ['off', 'unavailable', 'unknown']) | list | count == 0 }}"
+                    timeout: '00:00:03'
+              - stop: Window open - heating held off
 
-  - choose:
-      - conditions:
-          - condition: template
-            value_template: "{{ windows_open }}"
-        sequence:
-          - if:
-              - condition: template
-                value_template: "{{ saved_climate_states | length > 0 }}"
-            then:
-              - action: scene.create
-                continue_on_error: true
-                data:
-                  scene_id: "{{ window_scene_id }}"
-                  entities: "{{ window_scene_entities }}"
-
-          - repeat:
-              for_each: "{{ thermostat_list }}"
-              sequence:
-                - condition: template
-                  value_template: >
-                    {{ states(repeat.item) not in ['unavailable', 'unknown', 'none', ''] and
-                       states(repeat.item) != 'off' }}
-                - action: climate.set_hvac_mode
-                  target:
-                    entity_id: "{{ repeat.item }}"
-                  data:
-                    hvac_mode: "off"
-
-          - stop: "Window open - heating held off"
-
-  # --- Window closed: restore previous mode + temperature ---
-  - choose:
-      - conditions:
-          - condition: trigger
-            id: window_closed
-          - condition: template
-            value_template: "{{ not windows_open }}"
-        sequence:
-          - if:
-              - condition: template
-                value_template: "{{ states[window_scene_entity] is not none }}"
-            then:
-              - action: scene.turn_on
-                continue_on_error: true
-                target:
-                  entity_id: "{{ window_scene_entity }}"
-
-          - stop: "Window closed - heating restored"
+          - conditions: "{{ pending | count > 0 }}"
+            sequence:
+              # Consume only successful restores. An offline TRV must not reset its peers.
+              - repeat:
+                  for_each: "{{ pending | list }}"
+                  sequence:
+                    - variables:
+                        trv: "{{ repeat.item }}"
+                        scene: "{{ pending[trv] }}"
+                        mode: "{{ scene.split('_')[-2] }}"
+                        target_temp: "{{ scene.split('_')[-1] | int / 10 }}"
+                        confirmed: >
+                          {{ is_state(trv, mode) and
+                             (not target_temp or state_attr(trv, 'temperature') == target_temp) }}
+                    - condition: template
+                      value_template: >
+                        {{ states(trv) in ['off', 'heat', 'auto'] and
+                           window_sensor_list | reject('is_state', 'off') | list | count == 0 }}
+                    - if: "{{ not confirmed }}"
+                      then:
+                        # Retry on the heartbeat or reconnection, not every setpoint echo.
+                        - condition: template
+                          value_template: >
+                            {{ trigger.id | default('') in ['window_change', 'interval', 'ha_start'] or
+                               (trigger.id | default('') == 'thermostat_state' and trigger.entity_id == trv and
+                                (trigger.from_state is none or trigger.from_state.state in ['unknown', 'unavailable'])) }}
+                        - action: scene.turn_on
+                          continue_on_error: true
+                          target:
+                            entity_id: "{{ scene }}"
+                        - wait_template: >
+                            {{ (is_state(trv, mode) and
+                                (not target_temp or state_attr(trv, 'temperature') == target_temp)) or
+                               window_sensor_list | reject('is_state', 'off') | list | count > 0 }}
+                          timeout: '00:00:03'
+                    - condition: template
+                      value_template: >
+                        {{ is_state(trv, mode) and
+                           (not target_temp or state_attr(trv, 'temperature') == target_temp) and
+                           window_sensor_list | reject('is_state', 'off') | list | count == 0 }}
+                    - action: scene.delete
+                      target:
+                        entity_id: "{{ scene }}"
+              - if: "{{ window_sensor_list | reject('is_state', 'off') | list | count > 0 }}"
+                then:
+                  - stop: Window reopened during restore
 
   # --- Average external temperature (°F / K → °C; TRVZB always expects Celsius) ---
   - variables:
@@ -379,7 +380,7 @@ actions:
             {% else %}
               {% set temp = raw %}
             {% endif %}
-            {% if temp >= temp_min_valid and temp <= temp_max_valid %}
+            {% if temp >= temp_min and temp <= temp_max %}
               {% set ns.temps = ns.temps + [temp] %}
             {% endif %}
           {% endif %}
@@ -431,8 +432,9 @@ actions:
                   value_template: >
                     {{ climate_allows_update and
                        states(repeat.item) not in ['unavailable', 'unknown', 'none', ''] and
-                       not already_external }}
+                       external_option in select_options and not already_external }}
                 - action: select.select_option
+                  continue_on_error: true
                   target:
                     entity_id: "{{ repeat.item }}"
                   data:
@@ -457,6 +459,7 @@ actions:
                        states(repeat.item) not in ['unavailable', 'unknown', 'none', ''] and
                        not is_state(repeat.item, 'on') }}
                 - action: switch.turn_on
+                  continue_on_error: true
                   target:
                     entity_id: "{{ repeat.item }}"
 
@@ -480,6 +483,7 @@ actions:
                        states(repeat.item) not in ['unavailable', 'unknown', 'none', ''] and
                        (current_value != avg_temp | float or force_temp_refresh) }}
                 - action: number.set_value
+                  continue_on_error: true
                   target:
                     entity_id: "{{ repeat.item }}"
                   data:
@@ -512,8 +516,9 @@ actions:
                   value_template: >
                     {{ climate_allows_update and
                        states(repeat.item) not in ['unavailable', 'unknown', 'none', ''] and
-                       not already_internal }}
+                       internal_option in select_options and not already_internal }}
                 - action: select.select_option
+                  continue_on_error: true
                   target:
                     entity_id: "{{ repeat.item }}"
                   data:
@@ -537,6 +542,7 @@ actions:
                        states(repeat.item) not in ['unavailable', 'unknown', 'none', ''] and
                        not is_state(repeat.item, 'off') }}
                 - action: switch.turn_off
+                  continue_on_error: true
                   target:
                     entity_id: "{{ repeat.item }}"
 
@@ -546,45 +552,47 @@ actions:
 
   - condition: template
     value_template: >
-      {{ sync_target_temp and
+      {{ sync_target_temp and not window_feedback and
          thermostat_list | length > 1 and
          trigger.entity_id is defined and
          trigger.entity_id in thermostat_list and
-         trigger.to_state is defined and
-         trigger.to_state.attributes.temperature is defined }}
+         trigger.entity_id not in pending and
+         trigger.to_state is defined and trigger.to_state is not none and
+         trigger.from_state is not none and
+         trigger.from_state.state == trigger.to_state.state and
+         trigger.from_state.attributes.temperature is number and
+         states(trigger.entity_id) in (['heat', 'auto'] if skip_when_off else ['heat', 'auto', 'off']) and
+         trigger.to_state.attributes.temperature is defined and
+         state_attr(trigger.entity_id, 'temperature') == trigger.to_state.attributes.temperature }}
 
   - variables:
       triggered_thermostat: "{{ trigger.entity_id }}"
-      new_target_temp_raw: "{{ trigger.to_state.attributes.temperature | float(0) }}"
-      # TRVZB setpoint range is roughly 5–35 °C; reject garbage / cleared attributes
-      new_target_temp: >
-        {% set temp = new_target_temp_raw %}
-        {% if temp > 0 and temp >= 5 and temp <= 35 %}
-          {{ temp }}
-        {% else %}
-          {{ 0 }}
-        {% endif %}
+      new_target_temp: "{{ trigger.to_state.attributes.temperature | float(0) }}"
 
   - condition: template
-    value_template: "{{ new_target_temp | float(0) > 0 }}"
+    value_template: "{{ 4 <= new_target_temp <= 35 }}"
 
   - repeat:
       for_each: "{{ thermostat_list }}"
       sequence:
         - condition: template
           value_template: >
-            {{ states(repeat.item) not in ['unavailable', 'unknown', 'none', ''] }}
+            {{ repeat.item not in pending and
+               states(repeat.item) in (['heat', 'auto'] if skip_when_off else ['heat', 'auto', 'off']) and
+               state_attr(triggered_thermostat, 'temperature') == new_target_temp and
+               (not enable_window or 'on' not in window_sensor_list | map('states') | list) }}
 
         - variables:
             current_temp: "{{ state_attr(repeat.item, 'temperature') | float(0) }}"
 
-        # Skip self + unchanged values to avoid sync loops under mode: restart
+        # Skip self + unchanged values
         - condition: template
           value_template: >
             {{ repeat.item != triggered_thermostat and
                current_temp != new_target_temp }}
 
         - action: climate.set_temperature
+          continue_on_error: true
           target:
             entity_id: "{{ repeat.item }}"
           data:
