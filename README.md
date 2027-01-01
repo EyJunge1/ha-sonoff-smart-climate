@@ -74,11 +74,15 @@ With **Synchronize Target Temperature** enabled (default), the first active TRV 
 
 Use one automation per zone; no extra helpers are needed. Temporary scenes store each TRV's settings until Home Assistant reports the requested mode and setpoint (mode only if no valid setpoint was available). Offline TRVs retry on reconnection or the 30-second heartbeat without resetting already restored peers. A contact reporting `unknown` or `unavailable` blocks a pending restore.
 
-Update the blueprint with windows closed and heating in its normal state. Home Assistant clears dynamic scenes on restart or scene reload, so check the heating manually if that happens during ventilation.
+If a TRV reconnects after its peers have resumed heating, it uses the first active restored peer's current target and mode when synchronization is enabled. Reopening a window during a partial restore also updates the group snapshot from that peer.
+
+Update the blueprint with windows closed and heating in its normal state. By default Home Assistant clears dynamic scenes on restart or scene reload, so check the heating manually if that happens during ventilation.
+
+For restart recovery, set **Persistent Window Memory** (`window_memory`) to a dedicated Text helper (`input_text`) per zone instead of scenes. Start empty, set minimum length 0 and maximum 255, and omit `initial` so HA restores its last value. Never share or edit it during ventilation. The encoded entity IDs and settings must fit in the helper. Invalid or oversized memory stops the run with an error before heating is paused. The helper clears after all restores are confirmed.
 
 ## FAQ
 
-**Sensor unavailable?** Ignored. If all fail → internal sensor. Recovers automatically.
+**Sensor unavailable?** Ignored. If all fail → internal sensor. Recovers automatically. Optional `max_sensor_age_minutes` (default `0`, disabled) also excludes stale values. Set it above your sensor's normal reporting interval. It measures the last report to HA, not when the physical measurement was taken.
 
 **TRV drops to internal after ~2h?** Needs regular external updates. Blueprint re-pushes every 45 min by default. On Z2M, set `force_update: true` on the room sensor if HA never sees unchanged reports:
 
@@ -100,10 +104,10 @@ Update the blueprint with windows closed and heating in its normal state. Home A
 
 ## How it works
 
-1. **Window** (priority) — while open, heating is forced `off` and all other logic is blocked. Restoration starts without a configured delay; a slow TRV can take up to 3 seconds of confirmation time per attempt before moving to the next.
+1. **Window** (priority) — while open, heating is forced `off` and all other logic is blocked. HA waits up to 3 seconds for the group to switch off. A quick close with unconfirmed off reports allows another 5 seconds. Restore confirmation waits up to 3 seconds per TRV per attempt.
 2. **Average** — valid external temps (°F/K converted), ignore TRV’s own sensor
 3. **Mode + push** — external/internal (Z2M options or ZHA switch), write average
-4. **Sync** — on dial change, match setpoints across TRVs. Runs are queued so thermostat feedback cannot interrupt a group update.
+4. **Sync** — on dial change, match setpoints across TRVs. Runs are queued. If another active setpoint changed while waiting, the older run skips synchronization rather than overwriting the newer input.
 
 Triggers: `interval` (30s), `ha_start`, `sensor_change`, `target_temp_change`, `thermostat_state`, `window_change`.
 
